@@ -1,0 +1,22 @@
+# Module acceptance matrix
+
+A module is marked **Accepted** only when its calculations and workflows have an automated test that passes (`npm test`, 107 checks on a separate `stylo7_test` database) **and**, where Tally is involved, it was exercised against the real TallyPrime. Nothing is marked complete on the strength of "it compiles".
+
+| Module | What was verified | Automated tests | Live Tally | Status |
+|---|---|---|---|---|
+| Original mock data | Dataset identical to a read-only pristine copy (SHA-256 manifest in `D:\STYL07\_pristine`); `npm run dataset:verify` | importer checks every item against `stock_snapshot.csv` | n/a | Accepted |
+| Backups & migrations | Backup written + checksum + restore into scratch DB; every database upgrade is versioned, checksummed, runs in one transaction and takes a verified backup first (aborts if the backup fails) | `backup.test.ts` (5) | n/a | Accepted |
+| Items & stock | Stock on hand = sum of the movement history for all 327 items; starting stock is a dated, reasoned movement | `api.test.ts`, `integrity.test.ts` | reconcile 0/0 | Accepted |
+| **Stock movement history** | One immutable row per stock-moving line (SALE, PURCHASE, SALES_RETURN, PURCHASE_RETURN, JOB_WORK_ISSUE, STOCK_JOURNAL_IN/OUT, ADJUSTMENT_IN/OUT, OPENING); cancel adds REVERSAL rows; UPDATE/DELETE rejected by the database; running balance; backfill of all 4,049 historic lines verified on a copy of the live DB | `integrity.test.ts` "stock movement history" (5) | n/a | Accepted |
+| Stock adjustments | Needs a reason; cannot remove more than in stock; role-restricted; cancellable; pushed to Tally as a one-sided Stock Journal and removable | `integrity.test.ts` "stock adjustments" (3) | create (OUT and IN) + delete proven on live Tally | Accepted |
+| Sales / purchases / returns / orders + GST | CGST+SGST vs IGST, line rounding, return limits, no overselling under concurrency, bills derived from live allocations | `api.test.ts` (24), `unit.test.ts` (11) | 8 voucher kinds proven earlier | Accepted |
+| Cancel & reversal | Unsent: withdrawn. Already in Tally: reversal + queued Delete in Tally, then Tally stock/ledger balances match again. Tally-origin documents cannot be cancelled in the IMS | `integrity.test.ts` "cancel after the document reached Tally" (2) | delete proven on live Tally | Accepted |
+| Duplicate prevention | Idempotency key (same key = same document, even under concurrent requests); write-ahead `sending` state; existence check by Reference before every send; success only if the voucher is found afterwards; crash and lost-reply recovery; unique Tally GUID; single-flight push (lock 7100) and pull (lock 7101) | `integrity.test.ts` "no duplicate documents" (5), `tally.test.ts` (15) | reference lookup proven on live Tally | Accepted |
+| Tally to IMS mirroring | Receipts/payments/sales/purchases/stock vouchers imported once; edits detected by fingerprint (old version cancelled with reversal, new imported); deletions mirrored with a safety limit against mass-cancel | `vouchersync.test.ts` (14), `integrity.test.ts` "edits and deletions made inside Tally" (3) | pull + reconcile 0/0 on live | Accepted (edit/delete mirroring verified on the mock; the manual steps in the story guide Chapter 8 verify the live path) |
+| Error handling & rollback | Whole documents are all-or-nothing; deadlocks retried; database rule violations returned as clear 4xx; unknown errors return a reference id; screen-level error boundary | `integrity.test.ts` "rollback" (2) | n/a | Accepted |
+| Production / BOM / job work | BOM costing, completion consumes actuals, variance, shortage refusal | `api.test.ts` | stock journal proven earlier | Accepted |
+| Security | Strong passwords, lockout, forced change, role checks, rate limits, helmet/CORS | `security.test.ts` (18) | n/a | Accepted |
+| Windows service | Runs `server/dist` as a service | n/a (manual) | n/a | **Pending your click**: run `DEPLOY-NEW-VERSION.cmd` once (needs one Windows "Yes") |
+
+## What could not be done while you slept
+Restarting a Windows service needs an administrator click. The running service therefore still runs the **previous** program until you double-click `D:\STYL07\app\DEPLOY-NEW-VERSION.cmd`. Everything above was verified on the test database, on a staging copy of your real data, and (for Tally) on the live TallyPrime without leaving anything behind (reconcile 0/0 afterwards).

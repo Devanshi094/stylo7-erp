@@ -1,0 +1,33 @@
+{
+  "name": "stylo7-ims",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "db:init": "npm -w server run db:init",
+    "import": "npm -w server run import",
+    "dev:server": "npm -w server run dev",
+    "dev:web": "npm -w web run dev",
+    "build": "npm -w web run build && npm -w server run build",
+    "test": "npm -w server run test",
+    "start:server": "npm -w server run start",
+    "mock-tally": "npm -w server run mock-tally",
+    "tally:check": "npm -w server run tally:check",
+    "typecheck": "npm -w server run typecheck && npm -w web exec tsc -- --noEmit",
+    "backup": "npm -w server run backup",
+    "backup:verify": "npm -w server run backup:verify",
+    "restore": "npm -w server run restore --",
+    "start:prod": "npm -w server run start:prod",
+    "service": "node scripts/service.mjs",
+    "test-users": "npm -w server run test-users",
+    "test-users:remove": "npm -w server run test-users:remove",
+    "test-cleanup": "npm -w server run test-cleanup",
+    "test-cleanup:preview": "npm -w server run test-cleanup:preview",
+    "test-tally-receipt": "npm -w server run test-tally-receipt",
+    "dataset:verify": "npm -w server run dataset:verify",
+    "migrate": "npm -w server run migrate"
+  }
+}

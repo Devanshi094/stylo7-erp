@@ -1,0 +1,12 @@
+node_modules/
+.env
+dist/
+*.log
+backups/
+*.pdf
+*.mp4
+*.dump
+*.dump.sha256
+*.tmp.ts
+__pycache__/
+docs/story-guide/guide.html

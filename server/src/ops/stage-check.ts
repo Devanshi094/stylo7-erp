@@ -1,0 +1,11 @@
+import { initDb } from '../db/init.js';
+import { pool } from '../db/pool.js';
+await initDb();
+const q = async (s: string) => (await pool.query(s)).rows;
+console.log('migrations', (await q(`select version from schema_migrations order by 1`)).map((r) => r.version).join(','));
+console.log('inventory IN/OUT lines (posted vouchers)', (await q(`select count(*)::int n from inventory_lines l join vouchers v using(voucher_id) where v.status='posted' and l.stock_change<>0`))[0].n);
+console.log('movements', JSON.stringify(await q(`select movement_type, count(*)::int n from stock_movements group by 1 order by 1`)));
+console.log('stock_on_hand != sum(movements)', (await q(`select count(*)::int n from stock_on_hand h where abs(h.closing_qty - coalesce((select sum(qty_change) from stock_movements m where m.item_id=h.item_id),0)) > 0.0005`))[0].n);
+const snap = await q(`select count(*)::int n from stock_on_hand`);
+console.log('items in stock_on_hand', snap[0].n);
+await pool.end();
