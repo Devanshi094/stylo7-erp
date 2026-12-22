@@ -173,7 +173,7 @@ Same screen as Sales for **Purchase**, **Purchase Order**, **Debit Note**. A pur
 
 ### 4.6 Outstanding
 Tabs **Receivable / Payable**. Top: ageing by party (Not due, 1-30, 31-60, 61-90, 90+). Below: every open bill, filterable to **Overdue**. **Export Excel** for chasing payments.
-Receipts and payments are entered in **Tally**; they appear here after the next *Pull vouchers* (automatic every ~10 minutes, or press the button).
+Receipts and payments are entered in **Tally**; they appear here after the next *Pull vouchers* (automatic, usually within 20 seconds, or press the button).
 
 ### 4.7 Production
 Tabs: **Orders, BOM, Job work, WIP & scrap**.
@@ -209,8 +209,8 @@ Open **Tally Sync**. The cards show **Connection**, **Company**, **Queue** (pend
 |---|---|---|
 | **Pull masters from Tally** | Brings in items, stock groups, units and ledgers that exist in Tally but not here. Never deletes. | after someone adds an item/party in Tally; before pulling vouchers that use them |
 | **Push new masters** | Creates in Tally the items and parties made in the IMS | after you add a new item or party here, before sending its vouchers |
-| **Send queued vouchers now** | Sends waiting IMS documents to Tally | any time (it also runs by itself every 30 s) |
-| **Pull vouchers entered in Tally** | Imports receipts, payments, contra, journals, sales, purchases, notes, orders, stock journals made in Tally; applies bill settlements | any time (automatic about every 10 min) |
+| **Send queued vouchers now** | Sends waiting IMS documents to Tally | any time (it also runs by itself every 10 s) |
+| **Pull vouchers entered in Tally** | Imports receipts, payments, contra, journals, sales, purchases, notes, orders, stock journals made in Tally; applies bill settlements | any time (automatic, usually within 20 seconds) |
 | **Reconcile with Tally** | Compares closing stock of every item and every party balance with Tally and lists differences | daily, and after anything odd |
 
 ### 5.2 Voucher status (Outbox tab)
@@ -227,7 +227,7 @@ Nothing is lost if Tally is closed: documents queue and go when Tally is back. A
 - Create **masters first**: new party or item in the IMS > *Push new masters* > then documents.
 - Items and parties must exist on **both** sides with **identical names**.
 - Keep Tally **open on the company** on the IMS machine and no dialog open.
-- Vouchers **edited or deleted in Tally after they were imported** are not updated in the IMS. Reconcile will show the difference.
+- Vouchers **edited or deleted in Tally** are updated in the IMS. Renaming an existing item or party in Tally is not; use Reconcile to spot differences.
 - IMS-numbered vouchers are `S7-` (e.g. `S7-SAL-000123`); vouchers imported from Tally are `TLY-…`; the demo dataset ones are `D-…`.
 
 ---
@@ -378,4 +378,4 @@ If something is wrong and you are unsure: **do not delete anything.** Check Tall
 
 **GST in one paragraph:** each item carries an HSN and GST %. On save, tax per line = taxable value x rate. If the party's state equals the company's home state, tax splits half CGST / half SGST (paise remainders go to SGST so parts add up exactly); otherwise it is IGST. Credit/debit notes reverse the original. Reports net them off.
 
-**What it does not do (yet):** file GST returns; import Tally opening balances automatically; update vouchers edited/deleted in Tally after import; run over HTTPS or two-factor login by itself; verified-live real-GST mode.
+**What it does not do (yet):** file GST returns; import Tally opening balances automatically; follow renames of items or parties made in Tally; run over HTTPS or two-factor login by itself; verified-live real-GST mode.

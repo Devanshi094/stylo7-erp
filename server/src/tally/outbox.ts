@@ -131,16 +131,22 @@ export async function processOutbox(opts: { limit?: number; force?: boolean; ids
 }
 
 let timer: NodeJS.Timeout | undefined;
-export async function startOutboxWorker(log: { info: (m: string) => void; error: (e: unknown) => void }, everyMs = 30000) {
+const FULL_PULL_EVERY_MS = 30 * 60_000;
+export async function startOutboxWorker(log: { info: (m: string) => void; error: (e: unknown) => void }, everyMs = 10000) {
   if (timer) return;
-  const { pullLedgerVouchers, checkRecentDeletions } = await import('./vouchersync.js');
-  let tick = 0;
+  const { pullLedgerVouchers, syncChanges } = await import('./vouchersync.js');
+  let running = false, lastFull = Date.now();
+  const tick = async () => {
+    await processOutbox().then((r) => r.processed && log.info(`tally outbox: ${r.sent}/${r.processed} sent`)).catch(log.error);
+    // then bring in whatever was entered, edited or deleted in Tally (skipped quietly while Tally is down)
+    await syncChanges().then((r) => r && (r.imported || r.mirrored) && log.info(`tally: ${r.imported} imported, ${r.mirrored} mirrored`)).catch(() => {});
+    // now and then read everything again, as a safety net
+    if (Date.now() - lastFull >= FULL_PULL_EVERY_MS) { lastFull = Date.now(); await pullLedgerVouchers().catch(() => {}); }
+  };
   timer = setInterval(() => {
-    processOutbox().then((r) => r.processed && log.info(`tally outbox: ${r.sent}/${r.processed} sent`)).catch(log.error)
-      // then, every time, notice recent IMS documents that were deleted in Tally (skipped quietly while Tally is down)
-      .then(() => checkRecentDeletions()).then((n) => n && log.info(`tally: ${n} deleted in Tally, cancelled here`)).catch(() => {});
-    // every ~10 minutes also pull what was entered, edited or deleted in Tally (skipped quietly while Tally is down)
-    if (++tick % 20 === 0) pullLedgerVouchers().then((r) => (r.imported || r.mirrored) && log.info(`tally pull: ${r.imported} imported, ${r.mirrored} mirrored`)).catch(() => {});
+    if (running) return;                    // never let a slow Tally stack requests up
+    running = true;
+    tick().finally(() => { running = false; });
   }, everyMs);
   timer.unref();
 }

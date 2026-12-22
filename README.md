@@ -41,7 +41,7 @@ For UI development run `npm run dev:server` and `npm run dev:web` (UI on http://
 4. From a terminal, a read-only live smoke test: `npm -w server run tally:check`.
 
 **How the sync works**
-- **Tally to IMS (vouchers):** *Pull vouchers entered in Tally* imports everything keyed directly in Tally: receipts, payments, contra, journals, **and** sales, purchases, credit/debit notes, sales/purchase orders, stock journals and material-out. Stock movements, GST split, ledger postings and bills are recreated in the IMS, and receipts/credit notes settle bill balances, so the IMS follows Tally. Already-known vouchers are skipped (matched by Tally's Reference field or GUID), so it is safe to run repeatedly; with `TALLY_AUTOSYNC=1` it also runs about every 10 minutes. A voucher that uses an item or party the IMS does not have is skipped with a warning (run *Pull masters* first), so stock is never half-updated. Vouchers edited or deleted in Tally are mirrored too (a deleted one is cancelled here and its stock restored). With `TALLY_AUTOSYNC=1` the 25 latest documents made in the app are also checked for deletion every 30 seconds.
+- **Tally to IMS (vouchers):** *Pull vouchers entered in Tally* imports everything keyed directly in Tally: receipts, payments, contra, journals, **and** sales, purchases, credit/debit notes, sales/purchase orders, stock journals and material-out. Stock movements, GST split, ledger postings and bills are recreated in the IMS, and receipts/credit notes settle bill balances, so the IMS follows Tally. Already-known vouchers are skipped (matched by Tally's Reference field or GUID), so it is safe to run repeatedly; with `TALLY_AUTOSYNC=1` it checks every 10 seconds whether anything changed in Tally and reads only what changed, so new, edited and deleted vouchers normally appear within about 20 seconds (a full re-read runs every 30 minutes as a safety net). New items and parties are pulled the same way. A voucher that uses an item or party the IMS does not have is skipped with a warning (run *Pull masters* first), so stock is never half-updated. Vouchers edited or deleted in Tally are mirrored too (a deleted one is cancelled here and its stock restored).
 - **Tally to IMS (masters):** *Pull masters* creates any stock groups, units, items and ledgers that exist in Tally but not here. It never deletes. *Reconcile* compares Tally's closing stock and party balances with the IMS and lists differences.
 - **IMS to Tally:** every sales, purchase, credit/debit note, order, stock journal and material-out voucher you create is saved *and* queued in an outbox with a fixed voucher number (`S7-SAL-000001`…) that is also sent as the REMOTEID. A background worker (set `TALLY_AUTOSYNC=1`) or the *Send queued vouchers now* button sends them.
 - **If Tally is closed:** vouchers stay `pending` and retry with backoff (up to 5 minutes between tries). Nothing is lost.
@@ -65,7 +65,7 @@ Defaults to confirm with the client's CA: the HSN codes assigned to each categor
 ## 4. Tests
 
 ```powershell
-npm test                        # 108 tests on a separate database (stylo7_test), under a minute
+npm test                        # 109 tests on a separate database (stylo7_test), under a minute
 npm -w server run typecheck
 ```
 

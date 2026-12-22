@@ -40,7 +40,7 @@ Both systems were **cleaned and reset** just before this guide was finalised: th
 TallyPrime Educational Mode only accepts **1st, 2nd or 31st** of a month. **Use the date 31-08-2025 on every document you create.** (The form defaults to today's date; that will be rejected by Tally. Test K8 uses that on purpose.)
 
 ### 0.4 Auto-send
-The service sends new documents to Tally by itself **about every 30 seconds** and pulls Tally changes about every 10 minutes. So a new document usually shows **pending** for a few seconds and then **sent**. Use the **Tally Sync > Send queued vouchers now** button to speed it up.
+The service sends new documents to Tally by itself **about every 10 seconds** and checks Tally for changes just as often. So a new document usually shows **pending** for a few seconds and then **sent**. Use the **Tally Sync > Send queued vouchers now** button to speed it up.
 
 ### 0.5 Put "IMS test" in the Narration
 Type **IMS test** in the *Narration* box of every document you create. It makes them easy to find in Tally's Day Book and to clean up later.

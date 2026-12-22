@@ -3,8 +3,8 @@ import { freshApp, admin } from './helpers.js';
 import { pool } from '../src/db/pool.js';
 import { startMockTally, type MockTally } from '../src/tally/mockServer.js';
 import { processOutbox, lookupByReference } from '../src/tally/outbox.js';
-import { deleteVoucherXml } from '../src/tally/xml.js';
-import { pullLedgerVouchers, parseTallyVouchers, checkRecentDeletions } from '../src/tally/vouchersync.js';
+import { deleteVoucherXml, ledgerMasterXml } from '../src/tally/xml.js';
+import { pullLedgerVouchers, parseTallyVouchers, syncChanges } from '../src/tally/vouchersync.js';
 import { reconcile } from '../src/tally/sync.js';
 import { tallyPost } from '../src/tally/client.js';
 
@@ -27,28 +27,6 @@ beforeAll(async () => {
   mock.state.items.get('Demo Lower Everyday S Navy')!.closing += 100;
 });
 afterAll(async () => { await mock.close(); await app.close(); await pool.end(); });
-
-describe('quick deletion check', () => {
-  it('cancels an IMS sale soon after it is deleted in Tally, and only that one', async () => {
-    const make = async () => (await post('/api/vouchers', { type: 'Sales', date: '2025-08-31', partyLedgerId: customer, lines: [{ itemId: 'DM-0019', qty: 2, rate: 200 }] })).json().voucherId as string;
-    const stock = async () => Number((await pool.query(`select closing_qty from stock_on_hand where item_id='DM-0019'`)).rows[0].closing_qty);
-    const before = await stock();
-    const gone = await make(), kept = await make();
-    await processOutbox({ force: true });
-    expect(await checkRecentDeletions()).toBe(0);
-    const [inTally] = await lookupByReference(gone, '2025-08-31');
-    await tallyPost(deleteVoucherXml(mock.state.company, 'Sales', inTally.number, inTally.date), mock.url);   // deleted by a person in Tally
-    expect(await checkRecentDeletions()).toBe(1);
-    const status = async (id: string) => (await pool.query(`select status from vouchers where voucher_id=$1`, [id])).rows[0].status;
-    expect(await status(gone)).toBe('cancelled');
-    expect(await status(kept)).toBe('posted');
-    expect(await stock()).toBe(before - 2);
-    expect(await checkRecentDeletions()).toBe(0);
-    // leave no trace for the tests below
-    await post(`/api/vouchers/${kept}/cancel`, { reason: 'test tidy up' });
-    await processOutbox({ force: true });
-  });
-});
 
 describe('Tally -> IMS receipts and payments', () => {
   let invoice = '';
@@ -108,6 +86,46 @@ describe('Tally -> IMS receipts and payments', () => {
     expect((await post('/api/tally/pull-vouchers')).statusCode).toBe(200);
     const s = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'sales', password: 'sales123' } });
     expect((await app.inject({ method: 'POST', url: '/api/tally/pull-vouchers', headers: { authorization: `Bearer ${s.json().token}` } })).statusCode).toBe(403);
+  });
+});
+
+describe('changes made in Tally show up without a full pull', () => {
+  const stock = async () => Number((await pool.query(`select closing_qty from stock_on_hand where item_id='DM-0019'`)).rows[0].closing_qty);
+  const status = async (id: string) => (await pool.query(`select status from vouchers where voucher_id=$1`, [id])).rows[0].status;
+  const changedOnly = () => mock.state.requests.filter((r) => r.includes('VoucherTypeName')).length;
+
+  it('a delete cancels that sale only, and nothing is read while Tally is unchanged', async () => {
+    const make = async () => (await post('/api/vouchers', { type: 'Sales', date: '2025-08-31', partyLedgerId: customer, lines: [{ itemId: 'DM-0019', qty: 2, rate: 200 }] })).json().voucherId as string;
+    const before = await stock();
+    const gone = await make(), kept = await make();
+    await processOutbox({ force: true });
+    expect((await syncChanges())!.imported).toBe(0);                 // first run reads everything once
+    const full = changedOnly();
+    const quiet = mock.state.requests.length;
+    expect(await syncChanges()).toBeNull();
+    expect(mock.state.requests.length).toBe(quiet + 1);             // only the counter was asked
+    const [inTally] = await lookupByReference(gone, '2025-08-31');
+    await tallyPost(deleteVoucherXml(mock.state.company, 'Sales', inTally.number, inTally.date), mock.url);   // deleted by a person in Tally
+    expect((await syncChanges())!.deleted).toBe(1);
+    expect(changedOnly()).toBe(full);                               // no voucher-type-by-type re-read
+    expect(await status(gone)).toBe('cancelled');
+    expect(await status(kept)).toBe('posted');
+    expect(await stock()).toBe(before - 2);
+    // leave no trace for the tests below
+    await post(`/api/vouchers/${kept}/cancel`, { reason: 'test tidy up' });
+    await processOutbox({ force: true });
+    await syncChanges();
+  });
+
+  it('a new receipt and a new party keyed in Tally arrive on the next check', async () => {
+    await tallyPost(ledgerMasterXml(mock.state.company, { name: 'Demo Walk In Buyer', group: 'Sundry Debtors', billwise: true }, {} as any), mock.url);
+    await tallyPost(receiptXml(10, 'ADV-QUICK', 'Advance'), mock.url);
+    const r = (await syncChanges())!;
+    expect(r.imported).toBe(1);
+    expect((await pool.query(`select 1 from ledgers where name='Demo Walk In Buyer'`)).rowCount).toBe(1);
+    const [v] = [...mock.state.vouchers.values()].filter((x) => x.entries.some((e) => e.bills.some((b) => b.name === 'ADV-QUICK')));
+    await tallyPost(deleteVoucherXml(mock.state.company, 'Receipt', v.number, v.date), mock.url);
+    expect((await syncChanges())!.deleted).toBe(1);
   });
 });
 

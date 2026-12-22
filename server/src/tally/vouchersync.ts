@@ -9,7 +9,8 @@
  * Tally auto-numbers vouchers, so the voucher number itself is not a reliable key.
  *
  * A voucher that mentions an item or party the IMS does not have is skipped with a warning (run "Pull masters" first), so stock and
- * ledgers never end up half-updated. Not handled: vouchers edited or deleted in Tally after they were imported.
+ * ledgers never end up half-updated. Edits and deletions made in Tally
+ * are mirrored. syncChanges() runs every few seconds and reads only what changed; the full pull is the safety net.
  */
 import type pg from 'pg';
 import crypto from 'node:crypto';
@@ -18,7 +19,7 @@ import { getSetting, round2 } from '../services/common.js';
 import { splitTax } from '../gst/rules.js';
 import { tallyConfig, tallyPost, logTally } from './client.js';
 import { collectionRequest, parseCollection, parseBalance, txt } from './xml.js';
-import { ping } from './sync.js';
+import { pullMasters } from './sync.js';
 import { pool } from '../db/pool.js';
 import { reverseVoucherEffects } from '../services/vouchers.js';
 import { recomputeBills } from '../services/bills.js';
@@ -46,6 +47,16 @@ export function voucherCollectionXml(company: string, typeName: string): string 
       'ALLLEDGERENTRIES.BILLALLOCATIONS.NAME', 'ALLLEDGERENTRIES.BILLALLOCATIONS.BILLTYPE',
       ...(inventory ? ['ALLINVENTORYENTRIES.LIST', 'ALLINVENTORYENTRIES.BATCHALLOCATIONS.GODOWNNAME'] : [])],
     filterFormula: `$VoucherTypeName = "${typeName.replace(/"/g, '')}"`,
+  });
+}
+
+/** Everything altered after a given AlterID, in one request: usually nothing or a handful, so it answers in about a second. */
+export function changedVouchersXml(company: string, sinceAlterId: number): string {
+  return collectionRequest({
+    company, id: 'S7TallyChanged', type: 'Voucher',
+    fetch: ['GUID', 'DATE', 'VOUCHERTYPENAME', 'VOUCHERNUMBER', 'REFERENCE', 'NARRATION', 'ISCANCELLED', 'ISOPTIONAL', 'PARTYLEDGERNAME', 'ALLLEDGERENTRIES.LIST',
+      'ALLLEDGERENTRIES.BILLALLOCATIONS.NAME', 'ALLLEDGERENTRIES.BILLALLOCATIONS.BILLTYPE', 'ALLINVENTORYENTRIES.LIST', 'ALLINVENTORYENTRIES.BATCHALLOCATIONS.GODOWNNAME'],
+    filterFormula: `$AlterID > ${Math.trunc(sinceAlterId)}`,
   });
 }
 
@@ -85,6 +96,7 @@ export function fingerprint(v: TallyVoucher): string {
 export interface VoucherSyncResult {
   scanned: number; alreadyKnown: number; imported: number; cancelledSkipped: number; billsSettled: number; billsCreated: number;
   bound: number; edited: number; deleted: number; mirrored: number; byType: Record<string, number>; warnings: string[];
+  busy?: boolean;
 }
 
 interface Ctx { companyState: string; cfg: any; res: VoucherSyncResult; mirror: boolean }
@@ -249,11 +261,11 @@ async function insertVoucher(c: pg.PoolClient, v: TallyVoucher, ctx: Ctx, o: Ins
  *   - vouchers DELETED in Tally are cancelled in the IMS (with safety limits so a half-answered request can never wipe data).
  * Single-flight: two pulls can never run at the same time.
  */
-export async function pullLedgerVouchers(types: readonly string[] = [...INVENTORY_VOUCHER_TYPES, ...LEDGER_VOUCHER_TYPES], opts: { mirror?: boolean } = {}): Promise<VoucherSyncResult> {
+export async function pullLedgerVouchers(types: readonly string[] = [...INVENTORY_VOUCHER_TYPES, ...LEDGER_VOUCHER_TYPES], opts: { mirror?: boolean; sinceAlterId?: number } = {}): Promise<VoucherSyncResult> {
   const res: VoucherSyncResult = { scanned: 0, alreadyKnown: 0, imported: 0, cancelledSkipped: 0, billsSettled: 0, billsCreated: 0, bound: 0, edited: 0, deleted: 0, mirrored: 0, byType: {}, warnings: [] };
   const lock = await pool.connect();
   try {
-    if (!(await lock.query(`select pg_try_advisory_lock(7101) ok`)).rows[0].ok) { res.warnings.push('Another pull is already running; skipped'); return res; }
+    if (!(await lock.query(`select pg_try_advisory_lock(7101) ok`)).rows[0].ok) { res.busy = true; res.warnings.push('Another pull is already running; skipped'); return res; }
     const { company } = await tallyConfig();
     const companyState = (await getSetting<any>(pool, 'company')).stateCode || '27';
     const cfg = await getSetting<any>(pool, 'tally');
@@ -262,7 +274,11 @@ export async function pullLedgerVouchers(types: readonly string[] = [...INVENTOR
 
     // 1. read EVERYTHING first: if Tally fails half way nothing has been changed yet
     const all: TallyVoucher[] = [];
-    for (const typeName of types) {
+    const since = opts.sinceAlterId;
+    if (since !== undefined) {
+      const vs = parseTallyVouchers(await tallyPost(changedVouchersXml(company, since), undefined, 90000));
+      all.push(...vs.filter((v) => types.includes(v.type)));
+    } else for (const typeName of types) {
       const vs = parseTallyVouchers(await tallyPost(voucherCollectionXml(company, typeName), undefined, 90000));
       for (const v of vs) if (!v.type) v.type = typeName;
       all.push(...vs);
@@ -278,7 +294,11 @@ export async function pullLedgerVouchers(types: readonly string[] = [...INVENTOR
     }
 
     // 3. deletions made in Tally
-    if (mirror) await mirrorDeletions(all, types, ctx);
+    // (a changes-only pull holds just the altered vouchers, so ask for the ids of everything that still exists)
+    if (mirror) {
+      const live = since === undefined ? all.filter((v) => !v.cancelled).map((v) => v.guid) : await liveGuids(company);
+      if (live) await mirrorDeletions(live, types, ctx);
+    }
   } finally {
     await lock.query(`select pg_advisory_unlock(7101)`).catch(() => {});
     lock.release();
@@ -287,8 +307,14 @@ export async function pullLedgerVouchers(types: readonly string[] = [...INVENTOR
   return res;
 }
 
-async function mirrorDeletions(all: TallyVoucher[], types: readonly string[], ctx: Ctx) {
-  const live = all.filter((v) => !v.cancelled).map((v) => v.guid);
+/** Ids of every voucher Tally still holds. null = Tally gave nothing back, which must never be read as "all deleted". */
+async function liveGuids(company: string): Promise<string[] | null> {
+  const x = await tallyPost(collectionRequest({ company, id: 'S7TallyIds', type: 'Voucher', fetch: ['GUID', 'ISCANCELLED', 'ISOPTIONAL'] }), undefined, 90000);
+  const rows = parseCollection(x, 'VOUCHER').filter((v) => txt(v.GUID));
+  return rows.length ? rows.filter((v) => txt(v.ISCANCELLED) !== 'Yes' && txt(v.ISOPTIONAL) !== 'Yes').map((v) => txt(v.GUID)) : null;
+}
+
+async function mirrorDeletions(live: string[], types: readonly string[], ctx: Ctx) {
   const known = Number((await pool.query(`select count(*)::int n from vouchers where status='posted' and tally_guid is not null and voucher_type = any($1)`, [[...types]])).rows[0].n);
   const gone = (await pool.query(`select voucher_id, voucher_type, voucher_number from vouchers where status='posted' and tally_guid is not null and voucher_type = any($1) and tally_guid <> all($2::text[])`, [[...types], live])).rows;
   if (!gone.length) return;
@@ -314,44 +340,39 @@ async function cancelDeletedInTally(g: GoneVoucher) {
   });
 }
 
+/** Tally's own change counters for the company: they move on every create, edit and delete. */
+export async function tallyCounters(): Promise<{ vch: number; mst: number } | null> {
+  const { company } = await tallyConfig();
+  const x = await tallyPost(collectionRequest({ company, id: 'S7Counters', type: 'Company', fetch: ['NAME', 'ALTVCHID', 'ALTMSTID'] }), undefined, 10000);
+  const rows = parseCollection(x, 'COMPANY');
+  const c = rows.find((r) => String(r['@_NAME'] ?? txt(r.NAME)).trim() === company) ?? (rows.length === 1 ? rows[0] : undefined);
+  const vch = Number(txt(c?.ALTVCHID)), mst = Number(txt(c?.ALTMSTID));
+  return vch > 0 && mst > 0 ? { vch, mst } : null;
+}
+
+let seen: { key: string; vch: number; mst: number } | undefined;
+export const forgetTallyCounters = () => { seen = undefined; };
+
 /**
- * Quick check, run every 30 s: are the latest documents made in the IMS still in Tally? Much lighter than the full pull, so a
- * delete made in Tally shows up almost at once. Older and Tally-entered vouchers, and edits, are still left to the full pull.
+ * Run every few seconds. Costs one tiny request while nothing changes in Tally. When something does, only what changed is read.
+ * The first run after a start (or after switching company) does a full pull. A failed run is simply repeated next time.
  */
-export const QUICK_CHECK_VOUCHERS = 25;
-export async function checkRecentDeletions(): Promise<number> {
-  const lock = await pool.connect();
-  try {
-    if (!(await lock.query(`select pg_try_advisory_lock(7101) ok`)).rows[0].ok) return 0;
-    const rows = (await pool.query(`select voucher_id, voucher_type, voucher_number, date::text as date, tally_guid from vouchers
-                                    where source='ims' and status='posted' and tally_guid is not null order by created_at desc limit $1`, [QUICK_CHECK_VOUCHERS])).rows;
-    if (!rows.length) return 0;
-    const p = await ping();
-    if (!p.reachable || !p.companyLoaded) return 0;
-    const { company } = await tallyConfig();
-    // one request for all of them: asking one by one would keep Tally busy for many seconds
-    const days = rows.map((r) => String(r.date).slice(0, 10)).sort();
-    const all = collectionRequest({ company, id: 'S7VchRecent', type: 'Voucher', fetch: ['GUID', 'REFERENCE', 'ISCANCELLED'], from: days[0], to: days[days.length - 1],
-      filterFormula: rows.map((r) => `$Reference = "${String(r.voucher_number).replace(/"/g, '')}"`).join(' OR ') });
-    const present = new Set(parseCollection(await tallyPost(all), 'VOUCHER').filter((v) => txt(v.ISCANCELLED) !== 'Yes').map((v) => txt(v.REFERENCE)));
-    const gone: GoneVoucher[] = [];
-    for (const r of rows) {
-      const day = String(r.date).slice(0, 10);
-      if (present.has(r.voucher_number)) continue;
-      // not found by its number: make sure by Tally's own id (someone may only have edited the reference)
-      const byId = collectionRequest({ company, id: 'S7VchByGuid', type: 'Voucher', fetch: ['GUID', 'ISCANCELLED'], from: day, to: day, filterFormula: `$GUID = "${String(r.tally_guid).replace(/"/g, '')}"` });
-      if (parseCollection(await tallyPost(byId), 'VOUCHER').some((v) => txt(v.GUID) === r.tally_guid && txt(v.ISCANCELLED) !== 'Yes')) continue;
-      gone.push(r);
-    }
-    // same safety as the full pull: many vanishing at once means something is wrong, not that they were all deleted
-    if (gone.length > 5) { await logTally('pull-vouchers', false, `${gone.length} recent documents were not found in Tally; nothing was cancelled. Check that the right company is open.`); return 0; }
-    for (const g of gone) await cancelDeletedInTally(g);
-    if (gone.length) await logTally('pull-vouchers', true, `deleted in Tally, cancelled here: ${gone.map((g) => g.voucher_number).join(', ')}`);
-    return gone.length;
-  } finally {
-    await lock.query(`select pg_advisory_unlock(7101)`).catch(() => {});
-    lock.release();
+export async function syncChanges(): Promise<VoucherSyncResult | null> {
+  const now = await tallyCounters();
+  if (!now) return null;
+  const { url, company } = await tallyConfig();
+  const key = `${url}|${company}`;
+  // a counter going backwards means the books were restored or replaced: start again from a full pull
+  const last = seen && seen.key === key && now.vch >= seen.vch && now.mst >= seen.mst ? seen : undefined;
+  if (last && now.vch === last.vch && now.mst === last.mst) return null;
+  if (!last || now.mst !== last.mst) await pullMasters();      // first, so that vouchers can use a new item or party
+  let res: VoucherSyncResult | null = null;
+  if (!last || now.vch !== last.vch || now.mst !== last.mst) {
+    res = await pullLedgerVouchers(undefined, { sinceAlterId: last?.vch });
+    if (res.busy) return res;                                  // another pull holds the lock: look again next time
   }
+  seen = { key, ...now };
+  return res;
 }
 
 /** Alias with a clearer name for the combined import. */

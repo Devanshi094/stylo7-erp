@@ -90,7 +90,7 @@ function TallyChip() {
 
 function Shell() {
   const nav = useNavigate();
-  useEffect(() => { const t = setInterval(() => window.dispatchEvent(new Event('ims:changed')), 30000); return () => clearInterval(t); }, []);
+  useEffect(() => { const t = setInterval(() => window.dispatchEvent(new Event('ims:changed')), 10000); return () => clearInterval(t); }, []);
   const user = session.user!;
   return (
     <div className="flex min-h-screen">

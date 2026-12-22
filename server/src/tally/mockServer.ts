@@ -18,6 +18,8 @@ export interface MockState {
   ledgers: Map<string, { parent: string; billwise: boolean; closing: number }>;
   vouchers: Map<string, { number: string; reference: string; guid: string; narration: string; type: string; date: string; xml: string; entries: { ledger: string; amount: number; bills: { name: string; type: string; amount: number }[] }[]; party: string; lines: { item: string; qty: number; unit: string; rate: number; amount: number; isIn: boolean; godown: string }[] }>;
   requests: string[];
+  altVch: number; altMst: number;   // Tally's change counters
+  alterIds: Map<string, number>;    // voucher key -> AlterID
   // fault injection
   down: boolean;            // refuse (destroy) every connection
   dropAfterApply: boolean;  // apply the next voucher, then kill the socket without answering (ambiguous failure)
@@ -31,11 +33,12 @@ export function mockRemoveVoucher(state: MockState, key: string): boolean {
     for (const l of v.lines) { const it = state.items.get(l.item); if (it) it.closing -= (l.isIn ? 1 : -1) * l.qty; }
     for (const e of v.entries) { const l = state.ledgers.get(e.ledger); if (l) l.closing -= e.amount; }
   }
-  state.vouchers.delete(key); return true;
+  state.vouchers.delete(key); state.alterIds.delete(key); state.altVch++; return true;
 }
 /** Simulate a user editing a voucher inside Tally: change a line quantity (stock and ledger balances follow). Same GUID, same Reference. */
 export function mockEditVoucherQty(state: MockState, key: string, lineIndex: number, newQty: number): void {
   const v = state.vouchers.get(key); if (!v) throw new Error('no such voucher');
+  state.alterIds.set(key, ++state.altVch);
   const l = v.lines[lineIndex]; const ratio = newQty / l.qty;
   const it = state.items.get(l.item)!; it.closing += (l.isIn ? 1 : -1) * (newQty - l.qty);
   const oldAmount = l.amount; l.qty = newQty; l.amount = Math.round(oldAmount * ratio * 100) / 100;
@@ -73,14 +76,16 @@ function collectionResponse(state: MockState, req: any): string {
   const formula = String(req?.ENVELOPE?.BODY?.DESC?.TDL?.TDLMESSAGE?.SYSTEM?.['#text'] ?? req?.ENVELOPE?.BODY?.DESC?.TDL?.TDLMESSAGE?.SYSTEM ?? '');
   let rows = '';
   const bal = (n: number, unit?: string) => `${n}${unit ? ' ' + unit : ''}`;
-  if (type === 'Company') rows = `<COMPANY NAME="${esc(state.company)}"><NAME>${esc(state.company)}</NAME></COMPANY>`;
+  if (type === 'Company') rows = `<COMPANY NAME="${esc(state.company)}"><NAME>${esc(state.company)}</NAME><ALTVCHID>${state.altVch}</ALTVCHID><ALTMSTID>${state.altMst}</ALTMSTID></COMPANY>`;
   else if (type === 'Unit') for (const [n, d] of state.units) rows += `<UNIT NAME="${esc(n)}"><NAME>${esc(n)}</NAME><DECIMALPLACES>${d}</DECIMALPLACES></UNIT>`;
   else if (type === 'StockGroup') for (const [n, p] of state.groups) rows += `<STOCKGROUP NAME="${esc(n)}"><PARENT>${esc(p)}</PARENT></STOCKGROUP>`;
   else if (type === 'StockItem') for (const [n, i] of state.items) rows += `<STOCKITEM NAME="${esc(n)}"><PARENT>${esc(i.parent)}</PARENT><BASEUNITS>${esc(i.unit)}</BASEUNITS><CLOSINGBALANCE>${bal(Math.round(i.closing * 1000) / 1000, i.unit)}</CLOSINGBALANCE></STOCKITEM>`;
   else if (type === 'Ledger') for (const [n, l] of state.ledgers) rows += `<LEDGER NAME="${esc(n)}"><PARENT>${esc(l.parent)}</PARENT><ISBILLWISEON>${l.billwise ? 'Yes' : 'No'}</ISBILLWISEON><CLOSINGBALANCE>${(Math.round(l.closing * 100) / 100).toFixed(2)}</CLOSINGBALANCE></LEDGER>`;
   else if (type === 'Voucher') {
     const mt = formula.match(/VoucherTypeName\s*=\s*"([^"]*)"/i), mr = [...formula.matchAll(/Reference\s*=\s*"([^"]*)"/gi)].map((m) => m[1]);
-    for (const v of state.vouchers.values()) {
+    const since = Number(formula.match(/AlterID\s*>\s*(\d+)/i)?.[1] ?? -1);
+    for (const [key, v] of state.vouchers) {
+      if ((state.alterIds.get(key) ?? 0) <= since) continue;
       if ((mt && v.type !== mt[1]) || (mr.length && !mr.includes(v.reference))) continue;
       rows += `<VOUCHER><DATE TYPE="Date">${v.date}</DATE><GUID>${esc(v.guid)}</GUID><NARRATION TYPE="String">${esc(v.narration)}</NARRATION><VOUCHERTYPENAME>${esc(v.type)}</VOUCHERTYPENAME><VOUCHERNUMBER>${esc(v.number)}</VOUCHERNUMBER><REFERENCE TYPE="String">${esc(v.reference)}</REFERENCE><ISCANCELLED>No</ISCANCELLED><PARTYLEDGERNAME TYPE="String">${esc(v.party)}</PARTYLEDGERNAME>`
         + v.lines.map((l) => `<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME TYPE="String">${esc(l.item)}</STOCKITEMNAME><ISDEEMEDPOSITIVE TYPE="Logical">${l.isIn ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE><RATE TYPE="Rate">${l.rate.toFixed(2)}/${esc(l.unit)}</RATE><AMOUNT TYPE="Amount">${l.amount.toFixed(2)}</AMOUNT><ACTUALQTY TYPE="Quantity"> ${l.qty} ${esc(l.unit)}</ACTUALQTY><BATCHALLOCATIONS.LIST><GODOWNNAME TYPE="String">${esc(l.godown)}</GODOWNNAME></BATCHALLOCATIONS.LIST></ALLINVENTORYENTRIES.LIST>`).join('')
@@ -104,12 +109,12 @@ function importResponse(state: MockState, req: any, raw: string, ctl: { dropAfte
       if (!state.groups && false) break;
       const n = nm(l);
       if (state.ledgers.has(n)) { errs.push(`Ledger '${n}' already exists`); continue; }
-      state.ledgers.set(n, { parent: txt(l.PARENT), billwise: txt(l.ISBILLWISEON) === 'Yes', closing: 0 }); created++;
+      state.ledgers.set(n, { parent: txt(l.PARENT), billwise: txt(l.ISBILLWISEON) === 'Yes', closing: 0 }); created++; state.altMst++;
     }
     for (const i of arr(m.STOCKITEM)) {
       const n = nm(i);
       if (state.items.has(n)) { errs.push(`Stock item '${n}' already exists`); continue; }
-      state.items.set(n, { parent: txt(i.PARENT), unit: txt(i.BASEUNITS), closing: 0 }); created++;
+      state.items.set(n, { parent: txt(i.PARENT), unit: txt(i.BASEUNITS), closing: 0 }); created++; state.altMst++;
     }
     for (const v of arr(m.VOUCHER)) {
       if (String(v['@_ACTION'] ?? '') === 'Delete') {
@@ -142,6 +147,7 @@ function importResponse(state: MockState, req: any, raw: string, ctl: { dropAfte
         for (const e of inv) for (const a of arr(e['ACCOUNTINGALLOCATIONS.LIST'])) state.ledgers.get(txt(a.LEDGERNAME))!.closing += Number(txt(a.AMOUNT));
       }
       const seq = ++mockSeq.n;   // monotonic: GUIDs and numbers are never reused after a delete, like Tally
+      state.alterIds.set(remote, ++state.altVch);
       state.vouchers.set(remote, { number: String(seq), reference, guid: `MOCK-GUID-${seq}`, narration: txt(v.NARRATION), type, date, xml: raw,
         party, lines: inv.map((e) => { const q = txt(e.ACTUALQTY); return { item: txt(e.STOCKITEMNAME), qty: qty(q), unit: q.replace(/^[\s\d.,-]+/, '').trim(), rate: parseBalance(String(txt(e.RATE)).split('/')[0]), amount: Math.abs(Number(txt(e.AMOUNT))), isIn: txt(e.ISDEEMEDPOSITIVE) === 'Yes', godown: txt(arr(e['BATCHALLOCATIONS.LIST'])[0]?.GODOWNNAME) || 'Main Location' }; }),
         // like live Tally, the posting list also contains the sales/purchase-ledger postings that travel inside the stock lines
@@ -157,7 +163,7 @@ function importResponse(state: MockState, req: any, raw: string, ctl: { dropAfte
 export async function startMockTally(opts: { port?: number; dataset?: string; company?: string } = {}): Promise<MockTally> {
   const dataset = opts.dataset ?? process.env.DATASET_DIR ?? 'D:/STYL07/Apparel-Manufacturing-Synthetic-Tally-Demo';
   const state: MockState = {
-    company: opts.company ?? 'DEMO APPAREL WORKS - SYNTHETIC', units: new Map(), groups: new Map(), items: new Map(), ledgers: new Map(), vouchers: new Map(), requests: [],
+    company: opts.company ?? 'DEMO APPAREL WORKS - SYNTHETIC', units: new Map(), groups: new Map(), items: new Map(), ledgers: new Map(), vouchers: new Map(), requests: [], altVch: 1, altMst: 1, alterIds: new Map(),
     down: false, dropAfterApply: false, eduMode: false, utf16: false,
   };
   seed(state, dataset);
